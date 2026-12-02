@@ -3,11 +3,11 @@
 # 流程：bun install → expo prebuild 生成 ios/ 工程 → xcodebuild 无签名
 # 构建 Release 的 .app → 按 Payload 结构压成 LibreTV-unsigned.ipa → 上传 artifact。
 #
-# runs-on 选 macos-15 而不是 macos-latest 的理由：macos-latest 是浮动别名，
-# 会随 GitHub 升级悄悄切换 macOS / Xcode 大版本，React Native 构建容易被
-# 这种突变打挂；macos-15 是固定镜像（macOS 15 + Xcode 16.x），与本项目
-# Expo SDK 58 / RN 0.88 是已验证稳妥的组合。若将来该标签下线，把它改成
-# macos-latest 即可，其余步骤不用动。
+# runs-on 选 macos-26：原先用 macos-15 固定镜像，但该机器池连续两次
+# 排队 15 分钟没分到 runner 就被 GitHub 取消（不是构建失败，是排不到机器），
+# 故改用 macos-26 池。macos-26 原生就是 macOS 26 + Xcode 26（镜像默认），
+# 正好与本项目部分 Swift 包要求的 Swift tools 6.2 对齐；
+# 不用 macos-latest 浮动别名，避免 GitHub 升级时悄悄切换大版本打挂构建。
 
 name: Build unsigned IPA
 
@@ -20,7 +20,7 @@ env:
 jobs:
   build-ipa:
     name: Build unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
 
     steps:
@@ -38,15 +38,26 @@ jobs:
         run: |
           echo "== runner 上已安装的 Xcode =="
           ls /Applications | grep -i xcode || true
-          echo "显式选定最高的 Xcode 26.x：部分 Swift 包要求 Swift tools 6.2（Xcode 26 自带），"
-          echo "默认的 Xcode 16.4 只有 Swift 6.1，会让内层 xcodebuild 报 Could not resolve package dependencies。"
-          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$XCODE_APP" ]; then
-            echo "::error::在 /Applications 下没找到 Xcode_26*.app，不能静默用错版本继续构建，中止"
+          echo "显式选定 Xcode 26：部分 Swift 包要求 Swift tools 6.2（Xcode 26 自带），"
+          echo "低版本 Xcode（如 16.4 只有 Swift 6.1）会让内层 xcodebuild 报 Could not resolve package dependencies。"
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            echo "选中：$XCODE_APP"
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          elif [ -d /Applications/Xcode.app ]; then
+            echo "没找到 Xcode_26*.app，改查 /Applications/Xcode.app 本身是否为 Xcode 26"
+            sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+            XCODE_MAJOR=$(xcodebuild -version | head -n 1 | sed -E 's/^Xcode ([0-9]+).*/\1/')
+            echo "/Applications/Xcode.app 的主版本：$XCODE_MAJOR"
+            if [ "$XCODE_MAJOR" != "26" ]; then
+              echo "::error::/Applications/Xcode.app 不是 Xcode 26（主版本为 $XCODE_MAJOR），不能静默用错版本继续构建，中止"
+              exit 1
+            fi
+            echo "选中：/Applications/Xcode.app（Xcode 26）"
+          else
+            echo "::error::既没找到 Xcode_26*.app，也没有 /Applications/Xcode.app，不能静默用错版本继续构建，中止"
             exit 1
           fi
-          echo "选中：$XCODE_APP"
-          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           echo "== 确认生效的工具链 =="
           xcodebuild -version
           xcrun swift --version
