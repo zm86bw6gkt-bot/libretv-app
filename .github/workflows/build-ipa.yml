@@ -1,0 +1,136 @@
+# 在 GitHub Actions 的 macOS runner 上构建未签名 IPA，供 SideStore 自签安装。
+#
+# 流程：bun install → expo prebuild 生成 ios/ 工程 → xcodebuild 无签名
+# 构建 Release 的 .app → 按 Payload 结构压成 LibreTV-unsigned.ipa → 上传 artifact。
+#
+# runs-on 选 macos-15 而不是 macos-latest 的理由：macos-latest 是浮动别名，
+# 会随 GitHub 升级悄悄切换 macOS / Xcode 大版本，React Native 构建容易被
+# 这种突变打挂；macos-15 是固定镜像（macOS 15 + Xcode 16.x），与本项目
+# Expo SDK 58 / RN 0.88 是已验证稳妥的组合。若将来该标签下线，把它改成
+# macos-latest 即可，其余步骤不用动。
+
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+
+env:
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain versions
+        run: |
+          echo "== macOS =="
+          sw_vers
+          echo "== Xcode（构建实际使用它，版本不对后面 prebuild/xcodebuild 会失败）=="
+          xcodebuild -version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: |
+          echo "安装依赖：先按 bun.lock 冻结安装；若锁文件与 package.json 对不上"
+          echo "（例如刚从 package.json 摘掉广告依赖），删锁重新安装。"
+          if ! bun install --frozen-lockfile; then
+            echo "::warning::bun.lock 与 package.json 不一致，删除锁文件重新安装"
+            rm -f bun.lock
+            bun install
+          fi
+          echo "依赖安装完成"
+
+      - name: Expo prebuild (generate ios project)
+        run: |
+          echo "生成 ios/ 原生工程（Continuous Native Generation），并自动安装 CocoaPods"
+          bunx expo prebuild --platform ios
+          echo "== ios/ 目录内容 =="
+          ls ios
+
+      - name: Build .app with xcodebuild (unsigned, Release)
+        working-directory: ios
+        run: |
+          set -e
+          WORKSPACE=$(ls -d ./*.xcworkspace 2>/dev/null | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::在 ios/ 下没找到 .xcworkspace，expo prebuild 可能没有成功，先看上一步日志"
+            exit 1
+          fi
+          echo "workspace: $WORKSPACE"
+
+          echo "探测可构建的 scheme（排除 Pods 相关 scheme，优先与工程同名的应用 scheme）"
+          SCHEME=$(python3 - "$WORKSPACE" <<'PYEOF'
+          import json, subprocess, sys
+          out = subprocess.check_output(["xcodebuild", "-list", "-workspace", sys.argv[1], "-json"])
+          data = json.loads(out)
+          container = data.get("workspace") or data.get("project") or {}
+          schemes = container.get("schemes", [])
+          candidates = [s for s in schemes if not s.startswith("Pods")]
+          name = container.get("name")
+          if name in candidates:
+              print(name)
+          elif candidates:
+              print(candidates[0])
+          else:
+              sys.exit("no app scheme found in: %r" % (schemes,))
+          PYEOF
+          )
+          if [ -z "$SCHEME" ]; then
+            echo "::error::没能从 xcodebuild -list 里探测到应用 scheme，构建中止"
+            exit 1
+          fi
+          echo "scheme: $SCHEME"
+
+          echo "开始无签名构建（CODE_SIGNING_ALLOWED=NO），完整日志写入 xcodebuild.log"
+          if ! xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build > xcodebuild.log 2>&1; then
+            echo "::error::xcodebuild 构建失败，日志最后 120 行如下（完整日志见本步骤输出文件 xcodebuild.log）"
+            tail -n 120 xcodebuild.log
+            exit 1
+          fi
+          echo "构建成功，Release-iphoneos 产物："
+          ls build/Build/Products/Release-iphoneos/
+
+      - name: Package unsigned IPA
+        run: |
+          APP=$(ls -d ios/build/Build/Products/Release-iphoneos/*.app 2>/dev/null | head -n 1)
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "::error::没找到构建产物 .app（应在 ios/build/Build/Products/Release-iphoneos/ 下），打包中止"
+            exit 1
+          fi
+          echo "把 $APP 按 IPA 的 Payload 结构打包（ditto 保留 bundle 结构，zip -y 保留符号链接）"
+          rm -rf Payload LibreTV-unsigned.ipa
+          mkdir Payload
+          ditto "$APP" "Payload/$(basename "$APP")"
+          zip -qry LibreTV-unsigned.ipa Payload
+          echo "打包完成："
+          ls -lh LibreTV-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreTV-unsigned-ipa
+          path: LibreTV-unsigned.ipa
+          if-no-files-found: error
