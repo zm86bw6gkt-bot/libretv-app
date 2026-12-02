@@ -106,12 +106,25 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build > xcodebuild.log 2>&1; then
-            echo "::error::xcodebuild 构建失败，日志最后 120 行如下（完整日志见本步骤输出文件 xcodebuild.log）"
+            echo "::error::xcodebuild 构建失败，下面先提取关键报错（完整日志会作为 artifact 上传，见后续步骤）"
+            echo "===== 与 ExpoModulesJSI 相关的日志及上下文（脚本阶段的真实 stderr 通常在这里）====="
+            grep -n -C 5 "ExpoModulesJSI" xcodebuild.log | head -n 200 || true
+            echo "===== 全部 error: 行 ====="
+            grep -n "error:" xcodebuild.log | head -n 100 || true
+            echo "===== 日志最后 120 行 ====="
             tail -n 120 xcodebuild.log
             exit 1
           fi
           echo "构建成功，Release-iphoneos 产物："
           ls build/Build/Products/Release-iphoneos/
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ios/xcodebuild.log
+          if-no-files-found: ignore
 
       - name: Package unsigned IPA
         run: |
