@@ -34,6 +34,23 @@ jobs:
           echo "== Xcode（构建实际使用它，版本不对后面 prebuild/xcodebuild 会失败）=="
           xcodebuild -version
 
+      - name: Select Xcode 26
+        run: |
+          echo "== runner 上已安装的 Xcode =="
+          ls /Applications | grep -i xcode || true
+          echo "显式选定最高的 Xcode 26.x：部分 Swift 包要求 Swift tools 6.2（Xcode 26 自带），"
+          echo "默认的 Xcode 16.4 只有 Swift 6.1，会让内层 xcodebuild 报 Could not resolve package dependencies。"
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            echo "::error::在 /Applications 下没找到 Xcode_26*.app，不能静默用错版本继续构建，中止"
+            exit 1
+          fi
+          echo "选中：$XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          echo "== 确认生效的工具链 =="
+          xcodebuild -version
+          xcrun swift --version
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
