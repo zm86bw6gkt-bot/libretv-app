@@ -7,12 +7,3 @@ tun:
     - any:53
   loopback-address:
     - 10.7.0.1
-
-
-
-
-
-
-
-
-
